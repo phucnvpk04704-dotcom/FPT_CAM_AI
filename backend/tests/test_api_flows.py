@@ -312,6 +312,16 @@ def test_recognize_roster_in_frame_multi_student(monkeypatch):
     import app.services.face as face_svc
     monkeypatch.setattr(face_svc, "image_from_base64", lambda _: np.zeros((720, 1280, 3), dtype=np.uint8))
     monkeypatch.setattr(face_svc, "get_engine", lambda: SimpleNamespace(get=lambda img: fake_faces))
+    # Face 0 (v2 / SV0002) is spoofed on a phone screen; Face 1 (v1 / SV0001) is a live student
+    monkeypatch.setattr(
+        face_svc,
+        "evaluate_passive_liveness",
+        lambda img, bbox: (
+            {"is_live": False, "liveness_score": 0.12, "attack_type": "SCREEN_REPLAY", "reason": "Màn hình điện thoại"}
+            if bbox[0] < 50
+            else {"is_live": True, "liveness_score": 0.94, "attack_type": None, "reason": None}
+        ),
+    )
 
     galleries = [
         {"student_id": 1, "student_code": "SV0001", "full_name": "SV 1", "gallery": np.stack([v1])},
@@ -319,7 +329,25 @@ def test_recognize_roster_in_frame_multi_student(monkeypatch):
     ]
     res = recognize_roster_in_frame("dummy", galleries, 0.42)
     assert res["faces_detected"] == 2
-    assert {m["student_code"] for m in res["matches"]} == {"SV0001", "SV0002"}
+    assert {m["student_code"] for m in res["matches"]} == {"SV0001"}
+    assert res["matches"][0]["liveness_score"] == 0.94
+    assert len(res["spoof_detected"]) == 1
+    assert res["spoof_detected"][0]["student_code"] == "SV0002"
+    assert res["spoof_detected"][0]["attack_type"] == "SCREEN_REPLAY"
+
+
+def test_passive_antispoof_onnx_pipeline_executes():
+    from app.services.antispoof import evaluate_passive_liveness
+    # Synthetic bright glare + sharp dark rectangular phone bezel around face bbox
+    img = np.full((480, 640, 3), 252, dtype=np.uint8)
+    import cv2
+    cv2.rectangle(img, (190, 90), (450, 390), (10, 10, 10), 6)
+    cv2.rectangle(img, (205, 105), (435, 375), (250, 250, 250), -1)
+    result = evaluate_passive_liveness(img, [240, 150, 400, 330])
+    assert "liveness_score" in result
+    assert "dl_real_prob" in result
+    assert result["is_live"] is False
+    assert result["attack_type"] in {"SCREEN_REPLAY", "PRINT_PHOTO"}
 
 
 def test_bulk_import_users_requires_major_class_code_for_students(client_and_db):

@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 from cryptography.fernet import Fernet
 from app.core.config import settings
+from app.services.antispoof import evaluate_passive_liveness
 
 _engine = None
 
@@ -92,7 +93,7 @@ def extract_embedding(base64_image: str):
     return vector, quality
 
 
-def extract_face_sample(base64_image: str, min_width_ratio: float = 0.14):
+def extract_face_sample(base64_image: str, min_width_ratio: float = 0.14, check_liveness: bool = False):
     """Extract a single face embedding + quality + yaw for enrollment."""
     image = image_from_base64(base64_image)
     faces = get_engine().get(image)
@@ -105,6 +106,10 @@ def extract_face_sample(base64_image: str, min_width_ratio: float = 0.14):
         raise ValueError("Chất lượng ảnh thấp, vui lòng giữ đủ sáng và nhìn rõ mặt")
     if _face_width_ratio(face, image.shape) < min_width_ratio:
         raise ValueError("Khuôn mặt hơi xa, vui lòng đưa mặt lại gần camera hơn")
+    if check_liveness:
+        liveness = evaluate_passive_liveness(image, face.bbox)
+        if not liveness["is_live"]:
+            raise ValueError(liveness["reason"] or "Phát hiện khuôn mặt giả mạo (ảnh điện thoại / ảnh in)")
     vector = np.asarray(face.normed_embedding, dtype=np.float32)
     yaw = _compute_yaw(face)
     return vector, float(face.det_score), yaw
@@ -192,44 +197,74 @@ def verify_face_in_frame(base64_image: str, target_gallery: np.ndarray) -> dict:
 
 
 def recognize_roster_in_frame(base64_image: str, roster_galleries: list[dict], threshold: float) -> dict:
-    """Detect ALL faces in the classroom camera frame and match against enrolled students.
+    """Detect ALL faces in the classroom camera frame, run Passive Anti-Spoofing on each face,
+    and match live faces 1-to-1 against enrolled students.
 
-    Performs 1-to-1 greedy assignment sorted by cosine similarity so multiple students
-    standing in front of the large camera can be recognized simultaneously.
+    Spoofed faces (phone/laptop screens, printed photos, replays) are rejected and reported
+    in `spoof_detected` instead of `matches`.
     """
     image = image_from_base64(base64_image)
     faces = get_engine().get(image)
     if not faces:
-        return {"faces_detected": 0, "valid_faces": 0, "matches": []}
+        return {"faces_detected": 0, "valid_faces": 0, "matches": [], "spoof_detected": []}
 
-    valid_faces = []
+    live_faces = []
+    spoof_detected = []
+    valid_count = 0
+
     for idx, face in enumerate(faces):
         det_score = float(face.det_score)
         if det_score < 0.45:
             continue
-        valid_faces.append((
-            idx,
-            np.asarray(face.normed_embedding, dtype=np.float32),
-            [round(float(v), 1) for v in face.bbox],
-            det_score,
-        ))
+        valid_count += 1
+        probe = np.asarray(face.normed_embedding, dtype=np.float32)
+        bbox = [round(float(v), 1) for v in face.bbox]
+        liveness = evaluate_passive_liveness(image, face.bbox)
 
-    if not valid_faces or not roster_galleries:
-        return {"faces_detected": len(faces), "valid_faces": len(valid_faces), "matches": []}
+        if not liveness["is_live"]:
+            # Identify which student (if any) was being spoofed so lecturer sees a fraud alert
+            suspected = None
+            best_sim = -1.0
+            for item in roster_galleries:
+                sim = compare_embedding_gallery(probe, item["gallery"])
+                if sim >= threshold and sim > best_sim:
+                    best_sim = sim
+                    suspected = item
+            spoof_detected.append({
+                "student_id": suspected["student_id"] if suspected else None,
+                "student_code": suspected.get("student_code") if suspected else None,
+                "full_name": suspected.get("full_name") if suspected else "Không xác định",
+                "similarity": round(float(best_sim), 4) if suspected else None,
+                "liveness_score": liveness["liveness_score"],
+                "attack_type": liveness["attack_type"],
+                "reason": liveness["reason"],
+                "bbox": bbox,
+            })
+            continue
+
+        live_faces.append((idx, probe, bbox, det_score, liveness["liveness_score"]))
+
+    if not live_faces or not roster_galleries:
+        return {
+            "faces_detected": len(faces),
+            "valid_faces": valid_count,
+            "matches": [],
+            "spoof_detected": spoof_detected,
+        }
 
     candidates = []
-    for face_idx, probe, bbox, det_score in valid_faces:
+    for face_idx, probe, bbox, det_score, liveness_score in live_faces:
         for item in roster_galleries:
             sim = compare_embedding_gallery(probe, item["gallery"])
             if sim >= threshold:
-                candidates.append((sim, face_idx, item, bbox, det_score))
+                candidates.append((sim, face_idx, item, bbox, det_score, liveness_score))
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     used_faces = set()
     used_students = set()
     matches = []
 
-    for sim, face_idx, item, bbox, det_score in candidates:
+    for sim, face_idx, item, bbox, det_score, liveness_score in candidates:
         sid = item["student_id"]
         if face_idx in used_faces or sid in used_students:
             continue
@@ -241,13 +276,15 @@ def recognize_roster_in_frame(base64_image: str, roster_galleries: list[dict], t
             "full_name": item.get("full_name"),
             "similarity": round(float(sim), 4),
             "det_score": round(float(det_score), 3),
+            "liveness_score": liveness_score,
             "bbox": bbox,
         })
 
     return {
         "faces_detected": len(faces),
-        "valid_faces": len(valid_faces),
+        "valid_faces": valid_count,
         "matches": matches,
+        "spoof_detected": spoof_detected,
     }
 
 

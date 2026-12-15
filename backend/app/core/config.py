@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     face_model_name: str = "buffalo_l"
     face_match_threshold: float = 0.42
     face_det_size: int = 640
+    antispoof_enabled: bool = True
+    antispoof_threshold: float = 0.55
     late_threshold_minutes: int = 15
     timezone_offset_hours: int = 7
     scheduler_days: str = "MON,TUE,WED,THU,FRI,SAT"

@@ -1,18 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, Pause, Play, ScanFace, ShieldAlert, Users, VideoOff } from 'lucide-react';
+import {
+  Camera,
+  CheckCircle2,
+  Pause,
+  Play,
+  ScanFace,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+  VideoOff,
+} from 'lucide-react';
 import { request } from '../services/api';
 import { formatViDate } from './ScheduleBoard';
 
 export default function LecturerGroupCameraModal({ course, session, onCommitted, onClose, onError }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const liveHitsRef = useRef({}); // student_id -> count of live frames passed
   const [ready, setReady] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [scanning, setScanning] = useState(false);
   const [paused, setPaused] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [requireTwoFrames, setRequireTwoFrames] = useState(true);
   const [lastFacesCount, setLastFacesCount] = useState(0);
-  const [recognizedMap, setRecognizedMap] = useState({}); // student_id -> { student_id, student_code, full_name, similarity, snapshot_image }
+  const [recognizedMap, setRecognizedMap] = useState({});
+  const [verifyingMap, setVerifyingMap] = useState({}); // students with 1/2 live frames
+  const [spoofAlerts, setSpoofAlerts] = useState([]);
   const [lockedList, setLockedList] = useState([]);
   const [lastSnapshot, setLastSnapshot] = useState(null);
 
@@ -59,19 +73,72 @@ export default function LecturerGroupCameraModal({ course, session, onCommitted,
         { method: 'POST', body: JSON.stringify({ image_base64: frame }) },
       );
       setLastFacesCount(res.faces_detected || 0);
-      if (res.matches?.length) {
-        setLastSnapshot(frame);
-        setRecognizedMap((prev) => {
-          const next = { ...prev };
-          for (const m of res.matches) {
-            const existing = next[m.student_id];
-            if (!existing || m.similarity > existing.similarity) {
-              next[m.student_id] = { ...m, snapshot_image: frame };
+
+      // Handle spoofed faces (phone/laptop screens, printed photos) — NEVER add to recognized list!
+      if (res.spoof_detected?.length) {
+        const nowTime = new Date().toLocaleTimeString('vi-VN');
+        setSpoofAlerts((prev) => {
+          const next = [...prev];
+          for (const sp of res.spoof_detected) {
+            if (sp.student_id) {
+              // Reset any partial live hits for a student caught spoofing
+              liveHitsRef.current[sp.student_id] = 0;
             }
+            const key = `${sp.student_code || 'UNKNOWN'}-${sp.attack_type}`;
+            const idx = next.findIndex((item) => item.key === key);
+            const entry = {
+              key,
+              student_code: sp.student_code,
+              full_name: sp.full_name || 'Không xác định',
+              attack_type: sp.attack_type,
+              liveness_score: sp.liveness_score,
+              reason: sp.reason,
+              time: nowTime,
+              count: idx >= 0 ? next[idx].count + 1 : 1,
+            };
+            if (idx >= 0) next[idx] = entry;
+            else next.unshift(entry);
           }
-          return next;
+          return next.slice(0, 12);
         });
       }
+
+      if (res.matches?.length) {
+        setLastSnapshot(frame);
+        const needed = requireTwoFrames ? 2 : 1;
+        const newlyConfirmed = [];
+        const stillVerifying = {};
+
+        for (const m of res.matches) {
+          const hits = (liveHitsRef.current[m.student_id] || 0) + 1;
+          liveHitsRef.current[m.student_id] = hits;
+          if (hits >= needed) {
+            newlyConfirmed.push(m);
+          } else {
+            stillVerifying[m.student_id] = { ...m, hits, needed };
+          }
+        }
+
+        setVerifyingMap((prev) => {
+          const merged = { ...prev, ...stillVerifying };
+          for (const c of newlyConfirmed) delete merged[c.student_id];
+          return merged;
+        });
+
+        if (newlyConfirmed.length) {
+          setRecognizedMap((prev) => {
+            const next = { ...prev };
+            for (const m of newlyConfirmed) {
+              const existing = next[m.student_id];
+              if (!existing || m.similarity > existing.similarity) {
+                next[m.student_id] = { ...m, snapshot_image: frame };
+              }
+            }
+            return next;
+          });
+        }
+      }
+
       if (res.locked_removed?.length) {
         setLockedList((prev) => {
           const map = new Map(prev.map((x) => [x.student_id, x]));
@@ -91,12 +158,11 @@ export default function LecturerGroupCameraModal({ course, session, onCommitted,
     if (!ready || paused || saving) return;
     const timer = setInterval(() => {
       scanNow();
-    }, 1300);
+    }, 1250);
     return () => clearInterval(timer);
-  }, [ready, paused, saving, scanning]);
+  }, [ready, paused, saving, scanning, requireTwoFrames]);
 
   async function stopAndCommit() {
-    // Stop webcam first
     streamRef.current?.getTracks().forEach((t) => t.stop());
     setPaused(true);
     const studentsList = Object.values(recognizedMap);
@@ -129,13 +195,20 @@ export default function LecturerGroupCameraModal({ course, session, onCommitted,
   }
 
   const recognizedList = Object.values(recognizedMap);
+  const verifyingList = Object.values(verifyingMap);
 
   return (
     <div className="modal-backdrop">
-      <div className="modal-card" style={{ width: 'min(1040px, 96vw)' }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" style={{ width: 'min(1080px, 96vw)' }} onClick={(e) => e.stopPropagation()}>
         <div className="panel-head">
           <div>
-            <h3><ScanFace size={20} style={{ verticalAlign: 'middle', marginRight: 8, color: 'var(--orange)' }} />Camera điểm danh tập thể AI</h3>
+            <h3>
+              <ScanFace size={20} style={{ verticalAlign: 'middle', marginRight: 8, color: 'var(--orange)' }} />
+              Camera điểm danh tập thể AI
+              <span className="pill green" style={{ marginLeft: 8, verticalAlign: 'middle' }}>
+                <ShieldCheck size={12} /> Anti-Spoofing chủ động (Chặn ảnh điện thoại / màn hình)
+              </span>
+            </h3>
             <p className="muted" style={{ marginBottom: 0 }}>
               {course.subject} ({course.class_name}) · Buổi {session.session_no} · {formatViDate(session.session_date)} ({session.start_time}-{session.end_time}) · Phòng {session.room}
             </p>
@@ -150,34 +223,79 @@ export default function LecturerGroupCameraModal({ course, session, onCommitted,
           </div>
         </div>
 
-        <div className="grid-2" style={{ gridTemplateColumns: 'minmax(420px, 1.65fr) minmax(260px, 1fr)', alignItems: 'start' }}>
+        <div className="grid-2" style={{ gridTemplateColumns: 'minmax(420px, 1.55fr) minmax(290px, 1fr)', alignItems: 'start' }}>
           <div>
             <div className="camera-box" style={{ marginTop: 0 }}>
-              <video ref={videoRef} playsInline muted style={{ maxHeight: 480 }} />
+              <video ref={videoRef} playsInline muted style={{ maxHeight: 460 }} />
               <div className="camera-actions" style={{ justifyContent: 'space-between', padding: '12px 16px' }}>
                 <span style={{ color: '#fff', fontSize: 12 }}>
                   <Camera size={14} style={{ verticalAlign: 'middle', marginRight: 6, color: 'var(--orange-bright)' }} />
-                  {paused ? 'Camera đang tạm dừng quét' : scanning ? 'Đang quét & nhận diện khuôn mặt...' : `Sẵn sàng · Phát hiện ${lastFacesCount} khuôn mặt trong khung hình`}
+                  {paused ? 'Camera đang tạm dừng' : scanning ? 'Đang quét khuôn mặt & kiểm tra thật/giả...' : `Sẵn sàng · Phát hiện ${lastFacesCount} khuôn mặt`}
                 </span>
-                <button type="button" className="btn secondary small-btn" disabled={!ready || scanning || saving} onClick={scanNow}>
-                  Quét ngay
-                </button>
+                <div className="inline">
+                  <label className="inline" style={{ color: '#e5e7eb', fontSize: 11 }}>
+                    <input
+                      type="checkbox"
+                      checked={requireTwoFrames}
+                      onChange={(e) => setRequireTwoFrames(e.target.checked)}
+                      style={{ width: 'auto' }}
+                    />
+                    Xác thực 2 khung hình liên tiếp
+                  </label>
+                  <button type="button" className="btn secondary small-btn" disabled={!ready || scanning || saving} onClick={scanNow}>
+                    Quét ngay
+                  </button>
+                </div>
               </div>
               {cameraError && <p className="error" style={{ padding: 12 }}>{cameraError}</p>}
             </div>
 
+            {spoofAlerts.length > 0 && (
+              <div style={{ marginTop: 10, background: '#fef2f2', border: '1.5px solid #ef4444', borderRadius: 11, padding: 12 }}>
+                <div className="inline" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                  <b style={{ color: '#b91c1c', fontSize: 12 }}>
+                    <ShieldAlert size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    Cảnh báo phát hiện giả mạo — Đã chặn không cho điểm danh ({spoofAlerts.length})
+                  </b>
+                  <button type="button" className="text-button danger-text" onClick={() => setSpoofAlerts([])}>Xóa log</button>
+                </div>
+                <div style={{ maxHeight: 130, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {spoofAlerts.map((sp) => (
+                    <div key={sp.key} style={{ background: '#fff', border: '1px solid #fecaca', borderRadius: 8, padding: '6px 10px', fontSize: 11 }}>
+                      <div className="inline" style={{ justifyContent: 'space-between' }}>
+                        <span>
+                          {sp.student_code && <span className="pill red" style={{ marginRight: 6 }}>{sp.student_code}</span>}
+                          <b>{sp.full_name}</b>
+                        </span>
+                        <span className="pill red">
+                          {sp.attack_type === 'SCREEN_REPLAY' ? 'Màn hình ĐT / Laptop' : 'Ảnh in / 2D'} · Thật: {(sp.liveness_score * 100).toFixed(0)}%
+                        </span>
+                      </div>
+                      <div className="cell-sub" style={{ color: '#991b1b' }}>{sp.reason} · {sp.time} (×{sp.count})</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="hint" style={{ marginTop: 8 }}>
-              Hướng dẫn: Sinh viên đứng trước camera (có thể nhiều sinh viên cùng lúc). Khi nhấn <b>"Tắt cam & Ghi danh toàn bộ"</b>, hệ thống sẽ lưu danh sách sinh viên đã nhận diện vào SQL Server.
+              Công nghệ chống giả mạo thụ động (<b>Passive Anti-Spoofing</b>): sử dụng ensemble <b>MiniFASNetV2 + MiniFASNetV1SE</b> kết hợp phân tích viền màn hình, vân Moiré/LCD và xác thực đa khung hình — sinh viên chỉ cần đứng tự nhiên trước cam, không cần chớp mắt hay quay đầu.
             </div>
           </div>
 
           <div style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 14, background: '#fafafa', display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div className="inline" style={{ justifyContent: 'space-between' }}>
-              <b style={{ fontSize: 13 }}><Users size={15} style={{ verticalAlign: 'middle', marginRight: 5 }} />Đã nhận diện ({recognizedList.length})</b>
-              <span className="pill green">Tự động</span>
+              <b style={{ fontSize: 13 }}><Users size={15} style={{ verticalAlign: 'middle', marginRight: 5 }} />Người thật đã xác nhận ({recognizedList.length})</b>
+              <span className="pill green">Live AI</span>
             </div>
 
-            <div style={{ maxHeight: 310, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 7 }}>
+            {verifyingList.length > 0 && (
+              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '7px 10px', fontSize: 11, color: '#92400e' }}>
+                Đang xác thực khung hình 1/2: {verifyingList.map((v) => `${v.student_code} (${v.full_name})`).join(', ')}
+              </div>
+            )}
+
+            <div style={{ maxHeight: 320, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 7 }}>
               {recognizedList.length === 0 ? (
                 <p className="muted" style={{ margin: '18px 0', textAlign: 'center' }}>
                   Chưa ghi nhận sinh viên nào. Hãy mời sinh viên đứng vào khung hình...
@@ -199,8 +317,13 @@ export default function LecturerGroupCameraModal({ course, session, onCommitted,
                     <div>
                       <span className="pill orange" style={{ marginRight: 6 }}>{st.student_code}</span>
                       <b style={{ fontSize: 12 }}>{st.full_name}</b>
+                      {st.liveness_score != null && (
+                        <div className="cell-sub" style={{ color: '#15803d' }}>
+                          Người thật: {(st.liveness_score * 100).toFixed(0)}% · Khớp: {(st.similarity * 100).toFixed(0)}%
+                        </div>
+                      )}
                     </div>
-                    <span className="pill green"><CheckCircle2 size={12} /> {(st.similarity * 100).toFixed(0)}%</span>
+                    <span className="pill green"><CheckCircle2 size={12} /> Hợp lệ</span>
                   </div>
                 ))
               )}

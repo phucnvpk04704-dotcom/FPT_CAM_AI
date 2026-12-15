@@ -924,6 +924,7 @@ def scan_classroom_faces(
         "matches": eligible_matches,
         "already_marked": already_marked,
         "locked_removed": locked_removed,
+        "spoof_detected": scan_res.get("spoof_detected", []),
     }
 
 

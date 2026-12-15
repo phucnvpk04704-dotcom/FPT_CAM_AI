@@ -49,7 +49,7 @@ def enroll(
     yaws = []
     for index, image in enumerate(data.images_base64, start=1):
         try:
-            vector, _, yaw = extract_face_sample(image)
+            vector, _, yaw = extract_face_sample(image, check_liveness=(index == 1))
         except Exception as exc:
             raise HTTPException(422, f"Ảnh {index}/3 không đạt yêu cầu: {exc}")
         samples.append(vector)
