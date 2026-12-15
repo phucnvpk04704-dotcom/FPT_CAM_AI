@@ -1,0 +1,5 @@
+role,email,full_name,student_code,lecturer_code,major_class_code,department,gender
+STUDENT,sv0001@gmail.com,Nguyễn Văn An,SV0001,,SE1801,Kỹ thuật phần mềm,Nam
+STUDENT,sv0002@gmail.com,Trần Thị Bình,SV0002,,SE1801,Kỹ thuật phần mềm,Nữ
+STUDENT,sv0003@gmail.com,Lê Minh Cường,SV0003,,SE1802,Trí tuệ nhân tạo,Nam
+LECTURER,gv001@gmail.com,Thầy Phạm Quốc Bảo,,GV001,,Công nghệ thông tin,Nam
